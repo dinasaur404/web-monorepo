@@ -1,0 +1,99 @@
+name: CI Bench (Max-Tuned GHA)
+
+on:
+  push:
+    branches: [bench/gha-max]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Max-Tuned Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Init telemetry
+        run: |
+          sh .github/scripts/telemetry-probe.sh init gha-max web-monorepo-verify
+          sh .github/scripts/telemetry-probe.sh mark checkout_done
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cache pnpm CLI binary
+        id: pnpm-cli
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pnpm-cli
+          key: bench-pnpm-cli-v1-${{ runner.os }}-${{ runner.arch }}-10.26.2
+
+      - name: Activate pinned pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          cli="$RUNNER_TEMP/pnpm-cli"
+          if [[ -x "$cli/node_modules/.bin/pnpm" ]]; then
+            echo 'PNPM_CLI_CACHE=hit'
+          else
+            echo 'PNPM_CLI_CACHE=miss'
+            npm install --prefix "$cli" --no-fund --no-audit --ignore-scripts --no-package-lock pnpm@10.26.2
+          fi
+          echo "$cli/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Resolve pnpm store path
+        id: store
+        shell: bash
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        id: pnpm-store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.store.outputs.path }}
+          key: bench-pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            bench-pnpm-store-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache Turborepo local cache
+        id: turbo-cache
+        uses: actions/cache@v4
+        with:
+          path: .turbo
+          key: bench-turbo-v1-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            bench-turbo-v1-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: |
+          echo "PNPM_STORE_CACHE=${{ steps.pnpm-store.outputs.cache-hit || 'false' }}"
+          echo "TURBO_CACHE_RESTORED=${{ steps.turbo-cache.outputs.cache-matched-key || 'none' }}"
+          pnpm install --frozen-lockfile --prefer-offline
+          sh .github/scripts/telemetry-probe.sh mark setup_done
+
+      - name: Run format:check + turbo (lint, typecheck, test, build) in parallel
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm run format:check &
+          pid_fmt=$!
+          pnpm exec turbo run lint typecheck test build &
+          pid_turbo=$!
+          rc=0
+          wait "$pid_fmt" || rc=$?
+          wait "$pid_turbo" || rc=$?
+          sh .github/scripts/telemetry-probe.sh mark exec_done
+          exit "$rc"
+
+      - name: Emit telemetry
+        if: always()
+        run: sh .github/scripts/telemetry-probe.sh emit
